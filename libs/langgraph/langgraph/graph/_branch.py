@@ -29,6 +29,10 @@ from langgraph._internal._runnable import (
 )
 from langgraph.constants import END, START
 from langgraph.errors import InvalidUpdateError
+from langgraph.graph.lowering_profile import (
+    LOWERING_PROFILE_METADATA_KEY,
+    get_attached_profile,
+)
 from langgraph.pregel._write import PASSTHROUGH, ChannelWrite, ChannelWriteEntry
 from langgraph.types import Send
 
@@ -84,6 +88,7 @@ class BranchSpec(NamedTuple):
     path: Runnable[Any, Hashable | list[Hashable]]
     ends: dict[Hashable, str] | None
     input_schema: type[Any] | None = None
+    metadata: dict[str, Any] | None = None
 
     @classmethod
     def from_path(
@@ -116,8 +121,17 @@ class BranchSpec(NamedTuple):
             pass
         # infer input schema
         input_schema = _get_branch_path_input_schema(path) if infer_schema else None
+        route_profile = get_attached_profile(path)
+        metadata = (
+            {LOWERING_PROFILE_METADATA_KEY: route_profile} if route_profile else None
+        )
         # create branch
-        return cls(path=path, ends=path_map_, input_schema=input_schema)
+        return cls(
+            path=path,
+            ends=path_map_,
+            input_schema=input_schema,
+            metadata=metadata,
+        )
 
     def run(
         self,

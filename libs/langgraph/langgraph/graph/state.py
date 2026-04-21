@@ -63,6 +63,7 @@ from langgraph.errors import (
 )
 from langgraph.graph._branch import BranchSpec
 from langgraph.graph._node import StateNode, StateNodeSpec
+from langgraph.graph.lowering_profile import get_attached_profile, merge_node_metadata
 from langgraph.managed.base import (
     ManagedValueSpec,
     is_managed_value,
@@ -687,6 +688,10 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 )
         if action is None:
             raise RuntimeError
+        metadata = merge_node_metadata(
+            metadata,
+            get_attached_profile(action),
+        )
         if node in self.nodes:
             raise ValueError(f"Node `{node}` already present.")
         if node == END or node == START:
