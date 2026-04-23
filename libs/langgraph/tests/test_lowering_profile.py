@@ -7,7 +7,10 @@ from typing_extensions import TypedDict
 from langgraph.constants import START
 from langgraph.graph import (
     StateGraph,
+    append_round_part_update,
     append_round_update,
+    append_sequence_update,
+    branch_route,
     emit,
     fanout_route,
     get_node_profile,
@@ -17,14 +20,16 @@ from langgraph.graph import (
     input_binding,
     literal_source,
     llm_node,
+    op_output_source,
     opaque_state,
+    output_phase,
     prompt_part,
     prompt_round,
     prompt_template,
     replay_result_source,
     resource_ref,
-    sequence_state,
     sequence_source,
+    sequence_state,
     set_state_update,
     state_source,
     tool_node,
@@ -59,8 +64,8 @@ def _writer_prompt():
                 prompt_part("history", transcript_source("history")),
                 prompt_part("items", sequence_source("items")),
                 prompt_part("literal", literal_source("hello")),
-                prompt_part("current", binding_source("item")),
-                prompt_part("rows", replay_result_source("rows")),
+                prompt_part("current", binding_source("item", path=("source_text",))),
+                prompt_part("rows", replay_result_source("rows", path=("text",))),
             ],
         ),
     )
@@ -74,8 +79,14 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
         writes=("history",),
         model="gpt-test",
         prompt_spec=_writer_prompt(),
-        emits=[emit("draft"), emit("summary", kind="val")],
+        emits=[emit("draft"), emit("summary", kind="val"), emit("tool_calls", kind="val")],
+        output_phases=[
+            output_phase("reasoning_trace", "summary", optional=True),
+            output_phase("tool_calls", "tool_calls", optional=True),
+        ],
         updates=[
+            set_state_update("scratch", op_output_source("think", "summary")),
+            append_sequence_update("items", op_output_source("think", "tool_calls")),
             append_round_update(
                 "history",
                 prompt_round(
@@ -84,7 +95,8 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
                     renderer="chat",
                     parts=[prompt_part("draft", state_source("scratch"))],
                 ),
-            )
+            ),
+            append_round_part_update("history", "tool_calls", op_output_source("think", "tool_calls")),
         ],
         inputs=[input_binding("history_in", transcript_source("history"))],
         extractor="writer_extract",
@@ -104,10 +116,20 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
     assert profile.prompt_spec.rounds[0].parts[1].source.kind == "sequence"
     assert profile.prompt_spec.rounds[0].parts[2].source.kind == "literal"
     assert profile.prompt_spec.rounds[0].parts[3].source.kind == "binding"
+    assert profile.prompt_spec.rounds[0].parts[3].source.path == ("source_text",)
     assert profile.prompt_spec.rounds[0].parts[4].source.kind == "replay_result"
+    assert profile.prompt_spec.rounds[0].parts[4].source.path == ("text",)
     assert profile.emits[0].name == "draft"
     assert profile.emits[1].kind == "val"
-    assert profile.updates[0].kind == "append_round"
+    assert profile.output_phases[0].phase_name == "reasoning_trace"
+    assert profile.output_phases[0].output_name == "summary"
+    assert profile.updates[0].source is not None
+    assert profile.updates[0].source.kind == "op_output"
+    assert profile.updates[0].kind == "set_state"
+    assert profile.updates[1].kind == "append_sequence"
+    assert profile.updates[2].kind == "append_round"
+    assert profile.updates[3].kind == "append_round_part"
+    assert profile.updates[3].part_name == "tool_calls"
     assert profile.extractor == "writer_extract"
 
 
@@ -219,6 +241,29 @@ def test_route_profiles_preserve_bind_result_and_targets() -> None:
     assert route_profile.result_name == "results"
     assert branch.metadata is not None
     assert LOWERING_PROFILE_METADATA_KEY in branch.metadata
+
+
+def test_branch_route_profiles_preserve_predicate_contract() -> None:
+    graph = StateGraph(LowerableState)
+
+    @host_node(impl="seed")
+    def seed(state: LowerableState) -> dict:
+        return {"items": ["x"]}
+
+    @branch_route(source_key="items", predicate="seq_empty", true_case="finish")
+    def route(state: LowerableState) -> str:
+        return "finish" if not state["items"] else "continue"
+
+    graph.add_node("seed", seed)
+    graph.add_conditional_edges("seed", route, {"finish": "__end__", "continue": "seed"})
+
+    branch = graph.branches["seed"]["route"]
+    route_profile = get_route_profile(branch.metadata)
+    assert route_profile is not None
+    assert route_profile.kind == "branch"
+    assert route_profile.source_key == "items"
+    assert route_profile.predicate == "seq_empty"
+    assert route_profile.true_case == "finish"
 
 
 def test_state_profiles_are_recoverable_from_schema_annotations() -> None:

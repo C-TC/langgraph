@@ -13,17 +13,32 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 @dataclass(frozen=True, slots=True)
 class PromptSourceSpec:
-    kind: Literal["literal", "state", "transcript", "sequence", "binding", "replay_result"]
+    kind: Literal["literal", "state", "transcript", "sequence", "binding", "replay_result", "op_output"]
     ref: str | None = None
+    path: tuple[str | int, ...] = ()
+    output_name: str | None = None
     value: Any = None
 
     def __post_init__(self) -> None:
         if self.kind == "literal":
-            if self.ref is not None:
-                raise ValueError("literal prompt sources may not declare ref")
+            if self.ref is not None or self.output_name is not None or self.path:
+                raise ValueError("literal prompt sources may not declare ref/output/path")
+            return
+        if self.kind == "op_output":
+            if not self.ref:
+                raise ValueError("op_output prompt source requires non-empty node ref")
+            if not self.output_name:
+                raise ValueError("op_output prompt source requires non-empty output_name")
             return
         if not self.ref:
             raise ValueError(f"{self.kind} prompt source requires non-empty ref")
+        if self.output_name is not None:
+            raise ValueError(f"{self.kind} prompt source may not declare output_name")
+        for step in self.path:
+            if not isinstance(step, str | int):
+                raise ValueError("prompt source path steps must be str or int")
+            if isinstance(step, int) and step < 0:
+                raise ValueError("prompt source item path indices must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,19 +102,43 @@ class EmitSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class OutputPhaseSpec:
+    phase_name: str
+    output_name: str
+    optional: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.phase_name:
+            raise ValueError("output phase name must be non-empty")
+        if not self.output_name:
+            raise ValueError("output phase output_name must be non-empty")
+
+
+@dataclass(frozen=True, slots=True)
 class UpdateSpec:
-    kind: Literal["set_state", "append_round"]
+    kind: Literal["set_state", "append_round", "append_round_part", "append_sequence"]
     target: str
     source: PromptSourceSpec | None = None
     round_spec: PromptRoundSpec | None = None
+    target_round: Literal["last_round"] | None = None
+    part_name: str | None = None
 
     def __post_init__(self) -> None:
         if not self.target:
             raise ValueError("update target must be non-empty")
         if self.kind == "set_state" and self.source is None:
             raise ValueError("set_state update requires a source")
+        if self.kind == "append_sequence" and self.source is None:
+            raise ValueError("append_sequence update requires a source")
         if self.kind == "append_round" and self.round_spec is None:
             raise ValueError("append_round update requires a round spec")
+        if self.kind == "append_round_part":
+            if self.source is None:
+                raise ValueError("append_round_part update requires a source")
+            if self.target_round != "last_round":
+                raise ValueError("append_round_part update currently requires target_round='last_round'")
+            if not self.part_name:
+                raise ValueError("append_round_part update requires non-empty part_name")
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +158,7 @@ class NodeProfile:
     writes: tuple[str, ...] = ()
     attrs: dict[str, Any] = field(default_factory=dict)
     emits: tuple[EmitSpec, ...] = ()
+    output_phases: tuple[OutputPhaseSpec, ...] = ()
     updates: tuple[UpdateSpec, ...] = ()
     resource_refs: tuple[ResourceRefSpec, ...] = ()
     extractor: str | None = None
@@ -131,12 +171,20 @@ class NodeProfile:
     def __post_init__(self) -> None:
         if self.kind == "llm" and self.prompt_spec is None:
             raise ValueError("llm node requires structured prompt_spec")
+        emit_names = {emit.name for emit in self.emits}
+        for phase in self.output_phases:
+            if phase.output_name not in emit_names:
+                raise ValueError(
+                    f"output phase {phase.phase_name!r} references unknown emit {phase.output_name!r}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
 class RouteProfile:
     kind: Literal["branch", "fanout", "foreach"]
     source_key: str | None = None
+    predicate: Literal["seq_empty"] | None = None
+    true_case: str | None = None
     bind: str | None = None
     result_name: str | None = None
     body_node: str | None = None
@@ -145,7 +193,19 @@ class RouteProfile:
 
     def __post_init__(self) -> None:
         if self.kind == "branch":
+            if self.predicate is None:
+                if self.source_key is not None or self.true_case is not None:
+                    raise ValueError("plain branch routes may not declare source_key or true_case without predicate")
+                return
+            if self.predicate != "seq_empty":
+                raise ValueError(f"unsupported branch predicate {self.predicate!r}")
+            if not self.source_key:
+                raise ValueError("predicate branch route requires non-empty source_key")
+            if not self.true_case:
+                raise ValueError("predicate branch route requires non-empty true_case")
             return
+        if self.predicate is not None or self.true_case is not None:
+            raise ValueError(f"{self.kind} route may not declare branch-only predicate fields")
         if not self.source_key:
             raise ValueError(f"{self.kind} route requires non-empty source_key")
         if not self.bind:
@@ -177,7 +237,10 @@ def _tupled(values: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(values)
 
 
-def _tupled_objs[T](values: Sequence[T] | None) -> tuple[T, ...]:
+T = TypeVar("T")
+
+
+def _tupled_objs(values: Sequence[T] | None) -> tuple[T, ...]:
     if values is None:
         return ()
     return tuple(values)
@@ -255,24 +318,28 @@ def literal_source(value: Any) -> PromptSourceSpec:
     return PromptSourceSpec(kind="literal", value=value)
 
 
-def state_source(key: str) -> PromptSourceSpec:
-    return PromptSourceSpec(kind="state", ref=key)
+def state_source(key: str, *, path: Sequence[str | int] = ()) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="state", ref=key, path=tuple(path))
 
 
-def transcript_source(key: str) -> PromptSourceSpec:
-    return PromptSourceSpec(kind="transcript", ref=key)
+def transcript_source(key: str, *, path: Sequence[str | int] = ()) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="transcript", ref=key, path=tuple(path))
 
 
-def sequence_source(key: str) -> PromptSourceSpec:
-    return PromptSourceSpec(kind="sequence", ref=key)
+def sequence_source(key: str, *, path: Sequence[str | int] = ()) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="sequence", ref=key, path=tuple(path))
 
 
-def binding_source(name: str) -> PromptSourceSpec:
-    return PromptSourceSpec(kind="binding", ref=name)
+def binding_source(name: str, *, path: Sequence[str | int] = ()) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="binding", ref=name, path=tuple(path))
 
 
-def replay_result_source(name: str) -> PromptSourceSpec:
-    return PromptSourceSpec(kind="replay_result", ref=name)
+def replay_result_source(name: str, *, path: Sequence[str | int] = ()) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="replay_result", ref=name, path=tuple(path))
+
+
+def op_output_source(node_id: str, output_name: str) -> PromptSourceSpec:
+    return PromptSourceSpec(kind="op_output", ref=node_id, output_name=output_name)
 
 
 def input_binding(name: str, source: PromptSourceSpec) -> InputBindingSpec:
@@ -283,12 +350,30 @@ def emit(name: str, *, kind: Literal["seg", "val"] = "seg") -> EmitSpec:
     return EmitSpec(name=name, kind=kind)
 
 
+def output_phase(phase_name: str, output_name: str, *, optional: bool = False) -> OutputPhaseSpec:
+    return OutputPhaseSpec(phase_name=phase_name, output_name=output_name, optional=optional)
+
+
 def set_state_update(target: str, source: PromptSourceSpec) -> UpdateSpec:
     return UpdateSpec(kind="set_state", target=target, source=source)
 
 
+def append_sequence_update(target: str, source: PromptSourceSpec) -> UpdateSpec:
+    return UpdateSpec(kind="append_sequence", target=target, source=source)
+
+
 def append_round_update(target: str, round_spec: PromptRoundSpec) -> UpdateSpec:
     return UpdateSpec(kind="append_round", target=target, round_spec=round_spec)
+
+
+def append_round_part_update(target: str, part_name: str, source: PromptSourceSpec) -> UpdateSpec:
+    return UpdateSpec(
+        kind="append_round_part",
+        target=target,
+        source=source,
+        target_round="last_round",
+        part_name=part_name,
+    )
 
 
 def resource_ref(uri: str, *, mode: Literal["read", "write", "read_write"] = "read") -> ResourceRefSpec:
@@ -303,6 +388,7 @@ def llm_node(
     prompt_spec: PromptSpec,
     attrs: dict[str, Any] | None = None,
     emits: Sequence[EmitSpec] | None = None,
+    output_phases: Sequence[OutputPhaseSpec] | None = None,
     updates: Sequence[UpdateSpec] | None = None,
     resource_refs: Sequence[ResourceRefSpec] | None = None,
     extractor: str | None = None,
@@ -314,6 +400,7 @@ def llm_node(
         writes=_tupled(writes),
         attrs=dict(attrs or {}),
         emits=_tupled_objs(emits),
+        output_phases=_tupled_objs(output_phases),
         updates=_tupled_objs(updates),
         resource_refs=_tupled_objs(resource_refs),
         extractor=extractor,
@@ -392,8 +479,20 @@ def host_node(
     return decorator
 
 
-def branch_route(*, next_node: str | None = None) -> Callable[[F], F]:
-    profile = RouteProfile(kind="branch", next_node=next_node)
+def branch_route(
+    *,
+    next_node: str | None = None,
+    source_key: str | None = None,
+    predicate: Literal["seq_empty"] | None = None,
+    true_case: str | None = None,
+) -> Callable[[F], F]:
+    profile = RouteProfile(
+        kind="branch",
+        source_key=source_key,
+        predicate=predicate,
+        true_case=true_case,
+        next_node=next_node,
+    )
 
     def decorator(func: F) -> F:
         return _attach_profile(func, profile)
