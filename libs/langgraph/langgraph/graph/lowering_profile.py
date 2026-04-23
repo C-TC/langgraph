@@ -92,9 +92,49 @@ class InputBindingSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class OutputFieldSpec:
+    name: str
+    schema: OutputSchemaSpec
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("output schema field name must be non-empty")
+
+
+@dataclass(frozen=True, slots=True)
+class OutputSchemaSpec:
+    kind: Literal["text", "record", "seq", "optional"]
+    fields: tuple[OutputFieldSpec, ...] = ()
+    item: OutputSchemaSpec | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind == "text":
+            if self.fields or self.item is not None:
+                raise ValueError("text output schema may not declare fields or item")
+            return
+        if self.kind == "record":
+            if not self.fields:
+                raise ValueError("record output schema requires at least one field")
+            if self.item is not None:
+                raise ValueError("record output schema may not declare item")
+            names = [field.name for field in self.fields]
+            if len(names) != len(set(names)):
+                raise ValueError("record output schema fields must be unique")
+            return
+        if self.kind in {"seq", "optional"}:
+            if self.fields:
+                raise ValueError(f"{self.kind} output schema may not declare fields")
+            if self.item is None:
+                raise ValueError(f"{self.kind} output schema requires item")
+            return
+        raise ValueError(f"unsupported output schema kind {self.kind!r}")
+
+
+@dataclass(frozen=True, slots=True)
 class EmitSpec:
     name: str
     kind: Literal["seg", "val"] = "seg"
+    schema: OutputSchemaSpec | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -122,6 +162,7 @@ class UpdateSpec:
     round_spec: PromptRoundSpec | None = None
     target_round: Literal["last_round"] | None = None
     part_name: str | None = None
+    phase_name: str | None = None
 
     def __post_init__(self) -> None:
         if not self.target:
@@ -139,6 +180,8 @@ class UpdateSpec:
                 raise ValueError("append_round_part update currently requires target_round='last_round'")
             if not self.part_name:
                 raise ValueError("append_round_part update requires non-empty part_name")
+        elif self.phase_name is not None:
+            raise ValueError("phase_name is only valid for append_round_part updates")
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,10 +268,21 @@ class StateProfile:
     replayable: bool = False
     append_only: bool = False
     immutable_items: bool = False
+    item_schema: OutputSchemaSpec | None = None
+    cohort_shared_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind == "opaque" and self.prompt_hot_path:
             raise ValueError("opaque_state may not declare prompt_hot_path=True")
+        if self.kind != "sequence" and self.item_schema is not None:
+            raise ValueError("item_schema is only valid for sequence_state")
+        if self.kind != "sequence" and self.cohort_shared_fields:
+            raise ValueError("cohort_shared_fields is only valid for sequence_state")
+        if len(self.cohort_shared_fields) != len(set(self.cohort_shared_fields)):
+            raise ValueError("cohort_shared_fields must be unique")
+        for field_name in self.cohort_shared_fields:
+            if not field_name:
+                raise ValueError("cohort_shared_fields entries must be non-empty")
 
 
 def _tupled(values: Sequence[str] | None) -> tuple[str, ...]:
@@ -346,8 +400,27 @@ def input_binding(name: str, source: PromptSourceSpec) -> InputBindingSpec:
     return InputBindingSpec(name=name, source=source)
 
 
-def emit(name: str, *, kind: Literal["seg", "val"] = "seg") -> EmitSpec:
-    return EmitSpec(name=name, kind=kind)
+def text_schema() -> OutputSchemaSpec:
+    return OutputSchemaSpec(kind="text")
+
+
+def record_schema(fields: dict[str, OutputSchemaSpec]) -> OutputSchemaSpec:
+    return OutputSchemaSpec(
+        kind="record",
+        fields=tuple(OutputFieldSpec(name=name, schema=schema) for name, schema in fields.items()),
+    )
+
+
+def seq_schema(item: OutputSchemaSpec) -> OutputSchemaSpec:
+    return OutputSchemaSpec(kind="seq", item=item)
+
+
+def optional_schema(item: OutputSchemaSpec) -> OutputSchemaSpec:
+    return OutputSchemaSpec(kind="optional", item=item)
+
+
+def emit(name: str, *, kind: Literal["seg", "val"] = "seg", schema: OutputSchemaSpec | None = None) -> EmitSpec:
+    return EmitSpec(name=name, kind=kind, schema=schema)
 
 
 def output_phase(phase_name: str, output_name: str, *, optional: bool = False) -> OutputPhaseSpec:
@@ -366,13 +439,20 @@ def append_round_update(target: str, round_spec: PromptRoundSpec) -> UpdateSpec:
     return UpdateSpec(kind="append_round", target=target, round_spec=round_spec)
 
 
-def append_round_part_update(target: str, part_name: str, source: PromptSourceSpec) -> UpdateSpec:
+def append_round_part_update(
+    target: str,
+    part_name: str,
+    source: PromptSourceSpec,
+    *,
+    phase_name: str | None = None,
+) -> UpdateSpec:
     return UpdateSpec(
         kind="append_round_part",
         target=target,
         source=source,
         target_round="last_round",
         part_name=part_name,
+        phase_name=phase_name,
     )
 
 
@@ -556,6 +636,8 @@ def sequence_state(
     replayable: bool = True,
     append_only: bool = False,
     immutable_items: bool = False,
+    item_schema: OutputSchemaSpec | None = None,
+    cohort_shared_fields: Sequence[str] = (),
 ) -> StateProfile:
     return StateProfile(
         kind="sequence",
@@ -563,6 +645,8 @@ def sequence_state(
         replayable=replayable,
         append_only=append_only,
         immutable_items=immutable_items,
+        item_schema=item_schema,
+        cohort_shared_fields=tuple(cohort_shared_fields),
     )
 
 

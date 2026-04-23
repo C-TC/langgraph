@@ -22,16 +22,20 @@ from langgraph.graph import (
     llm_node,
     op_output_source,
     opaque_state,
+    optional_schema,
     output_phase,
     prompt_part,
     prompt_round,
     prompt_template,
+    record_schema,
     replay_result_source,
     resource_ref,
+    seq_schema,
     sequence_source,
     sequence_state,
     set_state_update,
     state_source,
+    text_schema,
     tool_node,
     transcript_source,
     transcript_state,
@@ -48,7 +52,12 @@ class LowerableState(TypedDict):
     items: Annotated[
         list[str],
         operator.add,
-        sequence_state(replayable=True, append_only=True, immutable_items=True),
+        sequence_state(
+            replayable=True,
+            append_only=True,
+            immutable_items=True,
+            cohort_shared_fields=("target_language",),
+        ),
     ]
     scratch: str
 
@@ -79,7 +88,15 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
         writes=("history",),
         model="gpt-test",
         prompt_spec=_writer_prompt(),
-        emits=[emit("draft"), emit("summary", kind="val"), emit("tool_calls", kind="val")],
+        emits=[
+            emit("draft"),
+            emit("summary", kind="val", schema=optional_schema(text_schema())),
+            emit(
+                "tool_calls",
+                kind="val",
+                schema=seq_schema(record_schema({"tool_name": text_schema(), "query": text_schema()})),
+            ),
+        ],
         output_phases=[
             output_phase("reasoning_trace", "summary", optional=True),
             output_phase("tool_calls", "tool_calls", optional=True),
@@ -96,7 +113,12 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
                     parts=[prompt_part("draft", state_source("scratch"))],
                 ),
             ),
-            append_round_part_update("history", "tool_calls", op_output_source("think", "tool_calls")),
+            append_round_part_update(
+                "history",
+                "tool_calls",
+                op_output_source("think", "tool_calls"),
+                phase_name="tool_calls",
+            ),
         ],
         inputs=[input_binding("history_in", transcript_source("history"))],
         extractor="writer_extract",
@@ -121,6 +143,10 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
     assert profile.prompt_spec.rounds[0].parts[4].source.path == ("text",)
     assert profile.emits[0].name == "draft"
     assert profile.emits[1].kind == "val"
+    assert profile.emits[1].schema is not None
+    assert profile.emits[1].schema.kind == "optional"
+    assert profile.emits[2].schema is not None
+    assert profile.emits[2].schema.kind == "seq"
     assert profile.output_phases[0].phase_name == "reasoning_trace"
     assert profile.output_phases[0].output_name == "summary"
     assert profile.updates[0].source is not None
@@ -130,6 +156,7 @@ def test_llm_profile_preserves_structured_prompt_spec() -> None:
     assert profile.updates[2].kind == "append_round"
     assert profile.updates[3].kind == "append_round_part"
     assert profile.updates[3].part_name == "tool_calls"
+    assert profile.updates[3].phase_name == "tool_calls"
     assert profile.extractor == "writer_extract"
 
 
@@ -277,6 +304,7 @@ def test_state_profiles_are_recoverable_from_schema_annotations() -> None:
     assert items.replayable is True
     assert items.append_only is True
     assert items.immutable_items is True
+    assert items.cohort_shared_fields == ("target_language",)
     assert "scratch" not in profiles
 
 
