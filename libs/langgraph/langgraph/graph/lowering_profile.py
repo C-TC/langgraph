@@ -263,12 +263,13 @@ class RouteProfile:
 
 @dataclass(frozen=True, slots=True)
 class StateProfile:
-    kind: Literal["transcript", "sequence", "opaque"]
+    kind: Literal["state", "transcript", "sequence", "opaque"]
     prompt_hot_path: bool = False
     replayable: bool = False
     append_only: bool = False
     immutable_items: bool = False
     item_schema: OutputSchemaSpec | None = None
+    schema: OutputSchemaSpec | None = None
     cohort_shared_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -276,6 +277,8 @@ class StateProfile:
             raise ValueError("opaque_state may not declare prompt_hot_path=True")
         if self.kind != "sequence" and self.item_schema is not None:
             raise ValueError("item_schema is only valid for sequence_state")
+        if self.kind != "state" and self.schema is not None:
+            raise ValueError("schema is only valid for state_profile")
         if self.kind != "sequence" and self.cohort_shared_fields:
             raise ValueError("cohort_shared_fields is only valid for sequence_state")
         if len(self.cohort_shared_fields) != len(set(self.cohort_shared_fields)):
@@ -628,6 +631,14 @@ def foreach_route(
 
 def transcript_state(*, prompt_hot_path: bool = True) -> StateProfile:
     return StateProfile(kind="transcript", prompt_hot_path=prompt_hot_path)
+
+
+def state_profile(
+    *,
+    prompt_hot_path: bool = False,
+    schema: OutputSchemaSpec | None = None,
+) -> StateProfile:
+    return StateProfile(kind="state", prompt_hot_path=prompt_hot_path, schema=schema)
 
 
 def sequence_state(

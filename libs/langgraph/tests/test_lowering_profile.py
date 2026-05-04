@@ -34,6 +34,7 @@ from langgraph.graph import (
     sequence_source,
     sequence_state,
     set_state_update,
+    state_profile,
     state_source,
     text_schema,
     tool_node,
@@ -48,6 +49,10 @@ from langgraph.types import Send
 
 
 class LowerableState(TypedDict):
+    objective: Annotated[
+        str,
+        state_profile(prompt_hot_path=True, schema=record_schema({"text": text_schema()})),
+    ]
     history: Annotated[list[str], operator.add, transcript_state()]
     items: Annotated[
         list[str],
@@ -298,6 +303,11 @@ def test_state_profiles_are_recoverable_from_schema_annotations() -> None:
 
     assert profiles["history"].kind == "transcript"
     assert profiles["history"].prompt_hot_path is True
+
+    objective = profiles["objective"]
+    assert objective.kind == "state"
+    assert objective.prompt_hot_path is True
+    assert objective.schema == record_schema({"text": text_schema()})
 
     items = profiles["items"]
     assert items.kind == "sequence"
